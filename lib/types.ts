@@ -50,4 +50,6 @@ export type ErrorCode =
   | "PASSWORD_PROTECTED"
   | "TOO_MANY_PAGES"
   | "FILE_NOT_FOUND"
+  | "AI_KEY_REJECTED"
+  | "AI_NO_CREDIT"
   | "EXTRACTION_FAILED";

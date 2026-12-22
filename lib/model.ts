@@ -2,8 +2,9 @@ import Anthropic from "@anthropic-ai/sdk";
 import OpenAI from "openai";
 import { z } from "zod";
 import { toCents } from "./money";
+import { type AiKeys, STRONG_MODEL } from "./models";
 import { EXTRACTION_PROMPT } from "./prompt";
-import type { ExtractedStatement } from "./types";
+import type { ErrorCode, ExtractedStatement } from "./types";
 
 const MAX_OUTPUT_TOKENS = 64_000;
 /** Leaves room to load the PDF inside a 300 second function. */
@@ -20,15 +21,39 @@ export interface ModelReply {
   outputTokens: number;
 }
 
-export function configuredModels(): string[] {
-  return [
-    process.env.PRIMARY_MODEL || "gpt-5.6-luna",
-    process.env.FALLBACK_MODEL || "claude-sonnet-5",
-  ];
+// Keys are always passed in. Without that, the SDKs would fall back to the
+// server's own environment.
+const claude = (apiKey: string) => new Anthropic({ apiKey, authToken: null, maxRetries: 0 });
+const openAI = (apiKey: string) => new OpenAI({ apiKey, maxRetries: 0 });
+
+export function askModel(model: string, keys: AiKeys, content: StatementContent): Promise<ModelReply> {
+  if (!model.startsWith("gpt-")) return askClaude(model, keys.anthropic, content);
+  if (!keys.openai) throw new UnusableReplyError("no OpenAI key");
+  return askOpenAI(model, keys.openai, content);
 }
 
-export function askModel(model: string, content: StatementContent): Promise<ModelReply> {
-  return model.startsWith("gpt-") ? askOpenAI(model, content) : askClaude(model, content);
+/** Problems only the key's owner can fix. Retrying will not help. */
+export function accountProblem(error: unknown): ErrorCode | null {
+  if (!(error instanceof Anthropic.APIError || error instanceof OpenAI.APIError)) return null;
+  if (error.status === 401 || error.status === 403) return "AI_KEY_REJECTED";
+  return /credit balance|insufficient_quota|exceeded your current quota/i.test(error.message)
+    ? "AI_NO_CREDIT"
+    : null;
+}
+
+/** Free calls that prove each key works before any file is accepted. */
+export async function checkKeys(keys: AiKeys): Promise<"anthropic" | "openai" | null> {
+  const rejected = (call: Promise<unknown>) =>
+    call.then(() => false, (error) => {
+      if (accountProblem(error) === "AI_KEY_REJECTED") return true;
+      throw error;
+    });
+  const options = { timeout: 10_000 };
+  const [anthropic, openai] = await Promise.all([
+    rejected(claude(keys.anthropic).models.list({ limit: 1 }, options)),
+    keys.openai ? rejected(openAI(keys.openai).models.list(options)) : false,
+  ]);
+  return anthropic ? "anthropic" : openai ? "openai" : null;
 }
 
 function instruction(content: StatementContent): string {
@@ -37,12 +62,12 @@ function instruction(content: StatementContent): string {
     : "Here are the statement pages, in order. Extract per the system instructions. Return only the JSON object.";
 }
 
-async function askClaude(model: string, content: StatementContent): Promise<ModelReply> {
+async function askClaude(model: string, apiKey: string, content: StatementContent): Promise<ModelReply> {
   const images = "images" in content ? content.images : [];
   // Thinking can use up the whole output budget on dense statements. Newer
   // models cannot turn it off, so they get low effort instead.
-  const canDisableThinking = model === "claude-sonnet-5";
-  const message = await new Anthropic({ maxRetries: 0 }).messages
+  const canDisableThinking = model === STRONG_MODEL;
+  const message = await claude(apiKey).messages
     .stream(
       {
         model,
@@ -78,9 +103,9 @@ async function askClaude(model: string, content: StatementContent): Promise<Mode
   };
 }
 
-async function askOpenAI(model: string, content: StatementContent): Promise<ModelReply> {
+async function askOpenAI(model: string, apiKey: string, content: StatementContent): Promise<ModelReply> {
   const images = "images" in content ? content.images : [];
-  const completion = await new OpenAI({ maxRetries: 0 }).chat.completions.create(
+  const completion = await openAI(apiKey).chat.completions.create(
     {
       model,
       max_completion_tokens: MAX_OUTPUT_TOKENS,

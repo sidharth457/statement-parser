@@ -1,12 +1,12 @@
 import { start } from "workflow/api";
-import { toJobId } from "@/lib/auth";
-import { fail, json, withKey } from "@/lib/http";
+import { sealKeys, toJobId } from "@/lib/auth";
+import { fail, json, withKeys } from "@/lib/http";
 import { MAX_FILE_BYTES, newFileId, ownsFile, saveFile } from "@/lib/storage";
 import { parseStatement } from "@/workflows/parse-statement";
 
 /** Takes a PDF body, or {"fileId"} from /uploads. Returns a job to poll. */
 export function POST(request: Request) {
-  return withKey(request, { name: "parse", perMinute: 10 }, async (caller) => {
+  return withKeys(request, { name: "parse", perMinute: 10, verify: true }, async (caller) => {
     const type = request.headers.get("content-type")?.split(";")[0].trim();
     let fileId: string;
 
@@ -31,7 +31,7 @@ export function POST(request: Request) {
       return fail(415, "UNSUPPORTED_TYPE", "Send application/pdf, or application/json with a fileId.");
     }
 
-    const run = await start(parseStatement, [fileId]);
+    const run = await start(parseStatement, [fileId, sealKeys(caller.keys, fileId)]);
     return json({ jobId: toJobId(caller, run.runId), status: "processing" }, 202);
   });
 }

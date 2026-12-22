@@ -1,10 +1,10 @@
-import { createHash } from "node:crypto";
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { authenticate, fromJobId, toJobId } from "@/lib/auth";
+import { beforeAll, describe, expect, it, vi } from "vitest";
+import { fromJobId, openKeys, readCaller, sealKeys, toJobId } from "@/lib/auth";
 import { withBalances } from "@/lib/balances";
 import { toCsv } from "@/lib/csv";
 import { runLadder, type AttemptOutcome } from "@/lib/ladder";
 import { parseReply, UnusableReplyError } from "@/lib/model";
+import { modelsFor } from "@/lib/models";
 import { toCents } from "@/lib/money";
 import { reconcile } from "@/lib/reconcile";
 import { buildResult } from "@/lib/result";
@@ -95,8 +95,8 @@ describe("ladder", () => {
     expect(result.status).toBe("NEEDS_REVIEW");
     expect(result.warnings[0]).toMatch(/off by/);
   });
-  it("reports total failure", async () =>
-    expect((await run("IMAGES", { ok: false })).best).toBeNull());
+  it("reports total failure with the reason", async () =>
+    expect(await run("IMAGES", { ok: false, error: "AI_NO_CREDIT" })).toMatchObject({ best: null, error: "AI_NO_CREDIT" }));
 });
 
 describe("result", () => {
@@ -119,22 +119,30 @@ describe("result", () => {
 });
 
 describe("access", () => {
-  afterEach(() => vi.unstubAllEnvs());
-  const hash = (k: string) => createHash("sha256").update(k).digest("hex");
-  const as = (value?: string) =>
-    authenticate(new Request("http://x", { headers: value ? { authorization: value } : {} }));
+  beforeAll(() => void vi.stubEnv("APP_SECRET", "test-secret-test-secret-test-secret"));
+  const A = "fake-key-aaaaaaaaaaaaaaaa";
+  const B = "fake-key-bbbbbbbbbbbbbbbb";
+  const as = (anthropic?: string, openai?: string) =>
+    readCaller(new Request("http://x", {
+      headers: { ...(anthropic && { "x-anthropic-key": anthropic }), ...(openai && { "x-openai-key": openai }) },
+    }));
 
-  it("needs a configured key", () => {
-    vi.stubEnv("API_KEYS", "");
-    expect(as("Bearer one")).toBeNull();
-    vi.stubEnv("API_KEYS", `a:${hash("one")}, b:${hash("two")}`);
-    expect(as("Bearer one")?.name).toBe("a");
-    expect(as("Bearer two")?.name).toBe("b");
-    for (const bad of [undefined, "Bearer nope", "one", "Bearer ", `Bearer ${hash("one")}`]) expect(as(bad)).toBeNull();
+  it("needs an Anthropic key and takes an optional OpenAI one", () => {
+    for (const bad of [undefined, "short", `${A} x`]) expect(as(bad)).toBeNull();
+    expect(as(undefined, "fake-key-oooooooooooooooo")).toBeNull();
+    expect(as(A, "bad")).toBeNull();
+    expect(modelsFor(as(A)!.keys)).toEqual(["claude-sonnet-5"]);
+    expect(modelsFor(as(A, "fake-key-oooooooooooooooo")!.keys)).toEqual(["gpt-5.6-luna", "claude-sonnet-5"]);
   });
-  it("keeps customers apart", () => {
-    vi.stubEnv("API_KEYS", `a:${hash("one")},b:${hash("two")}`);
-    const [a, b] = [as("Bearer one")!, as("Bearer two")!];
+  it("seals keys to one file", () => {
+    const sealed = sealKeys({ anthropic: A, openai: null }, "file-1");
+    expect(Buffer.from(sealed, "base64url").toString("latin1")).not.toContain(A);
+    expect(openKeys(sealed, "file-1")).toEqual({ anthropic: A, openai: null });
+    expect(() => openKeys(sealed, "file-2")).toThrow();
+  });
+  it("keeps callers apart", () => {
+    const [a, b] = [as(A)!, as(B)!];
+    expect(a.id).not.toContain("aaaaaaaa");
     const job = toJobId(a, "wrun_123");
     expect(fromJobId(a, job)).toBe("wrun_123");
     expect(fromJobId(b, job)).toBeNull();

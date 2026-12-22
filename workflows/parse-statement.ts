@@ -2,25 +2,28 @@ import { runLadder, type AttemptOutcome } from "@/lib/ladder";
 import { buildResult, type ParseOutcome } from "@/lib/result";
 import type { ErrorCode, Modality } from "@/lib/types";
 
-/** Steps return only what the next one needs. The PDF itself is never stored in the run. */
-export async function parseStatement(fileId: string): Promise<ParseOutcome> {
+/**
+ * Steps return only what the next one needs. The PDF is never stored in the run,
+ * and the caller's AI keys are there only in encrypted form.
+ */
+export async function parseStatement(fileId: string, sealedKeys: string): Promise<ParseOutcome> {
   "use workflow";
   try {
-    const inspected = await inspect(fileId);
+    const inspected = await inspect(fileId, sealedKeys);
     if (!inspected.ok) return inspected;
 
-    const { best, usage } = await runLadder(
+    const { best, usage, error } = await runLadder(
       inspected.modality,
       inspected.models,
       async (model, modality): Promise<AttemptOutcome> => {
         try {
-          return await extract(fileId, model, modality);
+          return await extract(fileId, sealedKeys, model, modality);
         } catch {
           return { ok: false }; // retries are spent; move up the ladder
         }
       },
     );
-    if (!best) return { ok: false, error: "EXTRACTION_FAILED" };
+    if (!best) return { ok: false, error: error ?? "EXTRACTION_FAILED" };
     return { ok: true, result: buildResult(best, usage, inspected.authenticity, inspected.pages) };
   } finally {
     // The daily sweep catches anything this misses; do not lose the result over it.
@@ -28,28 +31,36 @@ export async function parseStatement(fileId: string): Promise<ParseOutcome> {
   }
 }
 
-async function inspect(fileId: string) {
+async function inspect(fileId: string, sealedKeys: string) {
   "use step";
   const { readStoredFile } = await import("@/lib/storage");
   const { inspectPdf, PdfError } = await import("@/lib/pdf");
-  const { configuredModels } = await import("@/lib/model");
+  const { openKeys } = await import("@/lib/auth");
+  const { modelsFor } = await import("@/lib/models");
   const failed = (error: ErrorCode) => ({ ok: false as const, error });
 
   const bytes = await readStoredFile(fileId);
   if (!bytes) return failed("FILE_NOT_FOUND");
   try {
-    return { ok: true as const, models: configuredModels(), ...(await inspectPdf(bytes)) };
+    const models = modelsFor(openKeys(sealedKeys, fileId));
+    return { ok: true as const, models, ...(await inspectPdf(bytes)) };
   } catch (error) {
     if (error instanceof PdfError) return failed(error.code);
     throw error;
   }
 }
 
-async function extract(fileId: string, model: string, modality: Modality): Promise<AttemptOutcome> {
+async function extract(
+  fileId: string,
+  sealedKeys: string,
+  model: string,
+  modality: Modality,
+): Promise<AttemptOutcome> {
   "use step";
   const { readStoredFile } = await import("@/lib/storage");
   const { readText, renderPages } = await import("@/lib/pdf");
-  const { askModel, parseReply, UnusableReplyError } = await import("@/lib/model");
+  const { accountProblem, askModel, parseReply, UnusableReplyError } = await import("@/lib/model");
+  const { openKeys } = await import("@/lib/auth");
 
   const bytes = await readStoredFile(fileId);
   if (!bytes) return { ok: false };
@@ -59,11 +70,13 @@ async function extract(fileId: string, model: string, modality: Modality): Promi
   const startedAt = Date.now();
   let usage;
   try {
-    const { text, ...tokens } = await askModel(model, content);
+    const { text, ...tokens } = await askModel(model, openKeys(sealedKeys, fileId), content);
     usage = { model, modality, ...tokens, seconds: (Date.now() - startedAt) / 1000 };
     return { ok: true, statement: parseReply(text), usage };
   } catch (error) {
     if (error instanceof UnusableReplyError) return { ok: false, usage };
+    const problem = accountProblem(error);
+    if (problem) return { ok: false, error: problem };
     // Provider errors can quote the request, so only the type is kept.
     throw new Error(`model call failed: ${error instanceof Error ? error.name : "unknown"}`);
   }

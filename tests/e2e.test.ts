@@ -1,18 +1,17 @@
 // Runs the built app for real, with local stand-ins for the model providers.
 // Usage: npm run build && npm run test:e2e
 import { spawn, type ChildProcess } from "node:child_process";
-import { createHash } from "node:crypto";
-import { existsSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterAll, beforeAll, expect, it } from "vitest";
 import { PDFDocument } from "pdf-lib";
 import { addScanPage, REPLY, textPdf } from "./fixtures";
 
-const KEYS = { a: "sp_test-a", b: "sp_test-b" };
-const hash = (k: string) => createHash("sha256").update(k).digest("hex");
+const KEYS = { a: "test-anthropic-key-aaaaaaaa", b: "test-anthropic-key-bbbbbbbb", bad: "test-anthropic-key-rejected" };
+const OPENAI = "test-openai-key-aaaaaaaaaaa";
 const calls: { provider: string; body: string }[] = [];
-let mode: "good" | "wrong-first" | "down" = "good";
+let mode: "good" | "wrong-first" | "down" | "no-credit" = "good";
 let app: ChildProcess;
 let models: Server;
 let base: string;
@@ -22,9 +21,17 @@ beforeAll(async () => {
   models = createServer(async (req, res) => {
     let body = "";
     for await (const chunk of req) body += chunk;
+    const sent = String(req.headers["x-api-key"] ?? req.headers.authorization);
+    if (sent.includes("rejected")) return void res.writeHead(401, { "content-type": "application/json" }).end("{}");
+    if (req.url!.includes("/models")) return void res.writeHead(200, { "content-type": "application/json" }).end('{"data":[],"has_more":false}');
     const claude = req.url!.includes("/messages");
+    expect(sent).toContain(claude ? KEYS.a : OPENAI);
     calls.push({ provider: claude ? "claude" : "openai", body });
     if (mode === "down") return void res.writeHead(500, { "content-type": "application/json" }).end("{}");
+    if (mode === "no-credit") {
+      const error = { type: "invalid_request_error", message: "Your credit balance is too low" };
+      return void res.writeHead(400, { "content-type": "application/json" }).end(JSON.stringify({ type: "error", error }));
+    }
     const reply = structuredClone(REPLY);
     if (mode === "wrong-first" && !claude) reply.accounts[0].transactions.pop();
     const text = JSON.stringify(reply);
@@ -54,10 +61,8 @@ beforeAll(async () => {
     env: {
       PATH: process.env.PATH, HOME: process.env.HOME, NODE_ENV: "production", PORT: String(port),
       WORKFLOW_TARGET_WORLD: "local", WORKFLOW_LOCAL_DATA_DIR: ".data/e2e-workflow",
-      API_KEYS: `a:${hash(KEYS.a)},b:${hash(KEYS.b)}`, CRON_SECRET: "cron-test",
-      PRIMARY_MODEL: "gpt-5.6-luna", FALLBACK_MODEL: "claude-sonnet-5",
-      OPENAI_API_KEY: "fake", OPENAI_BASE_URL: `${provider}/v1`,
-      ANTHROPIC_API_KEY: "fake", ANTHROPIC_BASE_URL: provider,
+      APP_SECRET: "test-secret-test-secret-test-secret", CRON_SECRET: "cron-test",
+      OPENAI_BASE_URL: `${provider}/v1`, ANTHROPIC_BASE_URL: provider,
     },
   });
   for (const out of [app.stdout, app.stderr]) out!.on("data", (d) => (log += d));
@@ -74,16 +79,16 @@ afterAll(() => {
   rmSync(".data/e2e-workflow", { recursive: true, force: true });
 });
 
-const api = (path: string, init: RequestInit & { key?: string } = {}) =>
+const api = (path: string, init: RequestInit & { key?: string; openai?: string } = {}) =>
   fetch(base + path, {
     ...init,
-    headers: { ...init.headers, ...(init.key ? { authorization: `Bearer ${init.key}` } : {}) },
+    headers: { ...init.headers, ...(init.key && { "x-anthropic-key": init.key }), ...(init.openai && { "x-openai-key": init.openai }) },
   });
-const submit = (bytes: Uint8Array, key: string | undefined = KEYS.a) =>
-  api("/api/v1/parse", { method: "POST", key, headers: { "content-type": "application/pdf" }, body: Buffer.from(bytes) });
-async function finish(bytes: Uint8Array) {
+const submit = (bytes: Uint8Array, key = KEYS.a, openai: string | undefined = OPENAI) =>
+  api("/api/v1/parse", { method: "POST", key, openai, headers: { "content-type": "application/pdf" }, body: Buffer.from(bytes) });
+async function finish(bytes: Uint8Array, submitted = submit(bytes)) {
   calls.length = 0;
-  const response = await submit(bytes);
+  const response = await submitted;
   expect(response.status).toBe(202);
   const { jobId } = await response.json();
   for (let i = 0; i < 200; i++) {
@@ -96,15 +101,17 @@ async function finish(bytes: Uint8Array) {
 const storedFiles = () =>
   existsSync(".data/uploads") ? readdirSync(".data/uploads", { recursive: true }).filter((f) => String(f).endsWith(".pdf")) : [];
 
-it("does nothing without a valid key", async () => {
+it("does nothing without a working AI key", async () => {
   const pdf = await (await textPdf()).save();
   const noKey = await fetch(`${base}/api/v1/parse`, { method: "POST", body: Buffer.from(pdf) });
   expect(noKey.status).toBe(401);
-  expect((await submit(pdf, "wrong")).status).toBe(401);
+  expect((await submit(pdf, KEYS.bad)).status).toBe(401);
+  expect((await submit(pdf, KEYS.a, "test-openai-key-rejected")).status).toBe(401);
+  expect(storedFiles()).toEqual([]);
   expect((await api("/api/v1/uploads", { method: "POST" })).status).toBe(401);
   expect((await api("/api/v1/jobs/anything")).status).toBe(401);
   expect((await api("/api/cron/cleanup")).status).toBe(401);
-  expect((await api("/api/cron/cleanup", { key: "cron-test" })).status).toBe(200);
+  expect((await api("/api/cron/cleanup", { headers: { authorization: "Bearer cron-test" } })).status).toBe(200);
   expect(calls).toHaveLength(0);
 });
 
@@ -134,6 +141,21 @@ it("moves to the stronger model when balances do not add up", async () => {
   expect(calls.map((c) => c.provider)).toEqual(["openai", "claude"]);
 });
 
+it("runs on an Anthropic key alone", async () => {
+  mode = "good";
+  const pdf = await (await textPdf()).save();
+  const job = await finish(pdf, api("/api/v1/parse", {
+    method: "POST", key: KEYS.a, headers: { "content-type": "application/pdf" }, body: Buffer.from(pdf),
+  }));
+  expect(job.result.status).toBe("RECONCILED");
+  expect(calls.map((c) => c.provider)).toEqual(["claude"]);
+});
+
+it("tells the user when their AI account is out of credit", async () => {
+  mode = "no-credit";
+  expect(await finish(await (await textPdf()).save())).toMatchObject({ status: "failed", error: "AI_NO_CREDIT" });
+});
+
 it("sends scans as page images", async () => {
   mode = "good";
   const job = await finish(await (await addScanPage(await PDFDocument.create())).save());
@@ -154,4 +176,14 @@ it("fails cleanly and still deletes the file when providers are down", async () 
   expect(job).toMatchObject({ status: "failed", error: "EXTRACTION_FAILED" });
   expect(storedFiles()).toEqual([]);
   expect(log).not.toContain("Sample Bakery");
+});
+
+it("never stores or logs a readable AI key", () => {
+  const files = readdirSync(".data/e2e-workflow", { recursive: true, withFileTypes: true }).filter((f) => f.isFile());
+  expect(files.length).toBeGreaterThan(0);
+  for (const file of files) {
+    const content = readFileSync(`${file.parentPath}/${file.name}`, "latin1");
+    for (const key of [KEYS.a, OPENAI]) expect(content.includes(key)).toBe(false);
+  }
+  for (const key of [KEYS.a, KEYS.bad, OPENAI]) expect(log).not.toContain(key);
 });

@@ -1,5 +1,5 @@
 import { reconcile } from "./reconcile";
-import type { ExtractedStatement, Modality, ReconResult, Usage } from "./types";
+import type { ErrorCode, ExtractedStatement, Modality, ReconResult, Usage } from "./types";
 
 export interface Attempt {
   statement: ExtractedStatement;
@@ -10,7 +10,7 @@ export interface Attempt {
 
 export type AttemptOutcome =
   | { ok: true; statement: ExtractedStatement; usage: Usage }
-  | { ok: false; usage?: Usage };
+  | { ok: false; usage?: Usage; error?: ErrorCode };
 
 /**
  * Cheap model on the text layer, then the strong model on it, then the strong
@@ -22,7 +22,7 @@ export async function runLadder(
   modality: Modality,
   models: string[],
   attempt: (model: string, modality: Modality) => Promise<AttemptOutcome>,
-): Promise<{ best: Attempt | null; usage: Usage[] }> {
+): Promise<{ best: Attempt | null; usage: Usage[]; error?: ErrorCode }> {
   const tiers = [...new Set(models)];
   const strongest = tiers[tiers.length - 1];
   const plan: [string, Modality][] = [
@@ -31,11 +31,15 @@ export async function runLadder(
   ];
 
   let best: Attempt | null = null;
+  let error: ErrorCode | undefined;
   const usage: Usage[] = [];
   for (const [model, mode] of plan) {
     const outcome = await attempt(model, mode);
     if (outcome.usage) usage.push(outcome.usage);
-    if (!outcome.ok) continue;
+    if (!outcome.ok) {
+      error = outcome.error ?? error;
+      continue;
+    }
     const { statement } = outcome;
     const recons = statement.accounts.map((a) =>
       reconcile(a, statement.periodStart, statement.periodEnd),
@@ -43,7 +47,7 @@ export async function runLadder(
     best = { statement, recons, model, modality: mode };
     if (allReconciled(best)) break;
   }
-  return { best, usage };
+  return { best, usage, error };
 }
 
 export function allReconciled(attempt: Attempt): boolean {

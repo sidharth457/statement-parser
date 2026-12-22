@@ -1,35 +1,53 @@
-import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import {
+  createCipheriv, createDecipheriv, createHmac, randomBytes, timingSafeEqual,
+} from "node:crypto";
+import type { AiKeys } from "./models";
 
+/**
+ * Callers bring their own AI keys. The keys are never stored readable: the only
+ * copy that leaves the request is encrypted, for the background job to use.
+ */
 export interface Caller {
-  name: string;
-  /** SHA-256 of the API key. Server-side only, so it also signs job ids. */
-  keyHash: string;
-  /** Short public id, used in storage paths. */
+  keys: AiKeys;
+  /** One-way id made from the Anthropic key. Owns the caller's files and jobs. */
   id: string;
 }
 
-/** API_KEYS holds "name:sha256" pairs, so the server never stores a usable key. */
-export function authenticate(request: Request): Caller | null {
-  const token = /^Bearer (\S+)$/.exec(request.headers.get("authorization") ?? "")?.[1];
-  if (!token) return null;
-  const presented = createHash("sha256").update(token).digest();
-
-  let caller: Caller | null = null;
-  for (const entry of (process.env.API_KEYS ?? "").split(",")) {
-    const [name, hash] = entry.trim().split(":");
-    if (!name || !/^[0-9a-f]{64}$/.test(hash ?? "")) continue;
-    if (timingSafeEqual(presented, Buffer.from(hash, "hex"))) {
-      const id = createHash("sha256").update(`id:${hash}`).digest("hex").slice(0, 16);
-      caller = { name, keyHash: hash, id };
-    }
-  }
-  return caller;
+function derive(purpose: string, value = ""): Buffer {
+  const secret = process.env.APP_SECRET;
+  if (!secret || secret.length < 32) throw new Error("APP_SECRET must be at least 32 characters");
+  return createHmac("sha256", secret).update(`${purpose}:${value}`).digest();
 }
 
-const sign = (caller: Caller, runId: string) =>
-  createHmac("sha256", caller.keyHash).update(runId).digest("base64url");
+const clean = (value: string | null) => (value && /^[\w-]{20,300}$/.test(value) ? value : null);
 
-/** Job ids are signed with the caller's key, so one customer cannot read another's job. */
+export function readCaller(request: Request): Caller | null {
+  const anthropic = clean(request.headers.get("x-anthropic-key"));
+  if (!anthropic) return null;
+  const openai = clean(request.headers.get("x-openai-key"));
+  if (request.headers.get("x-openai-key") && !openai) return null;
+  return { keys: { anthropic, openai }, id: derive("caller", anthropic).toString("hex").slice(0, 32) };
+}
+
+/** Bound to one file, so a sealed copy is useless with any other job. */
+export function sealKeys(keys: AiKeys, fileId: string): string {
+  const iv = randomBytes(12);
+  const cipher = createCipheriv("aes-256-gcm", derive("seal"), iv).setAAD(Buffer.from(fileId));
+  const body = Buffer.concat([cipher.update(JSON.stringify(keys), "utf8"), cipher.final()]);
+  return Buffer.concat([iv, cipher.getAuthTag(), body]).toString("base64url");
+}
+
+export function openKeys(sealed: string, fileId: string): AiKeys {
+  const raw = Buffer.from(sealed, "base64url");
+  const decipher = createDecipheriv("aes-256-gcm", derive("seal"), raw.subarray(0, 12), { authTagLength: 16 })
+    .setAAD(Buffer.from(fileId))
+    .setAuthTag(raw.subarray(12, 28));
+  return JSON.parse(Buffer.concat([decipher.update(raw.subarray(28)), decipher.final()]).toString("utf8"));
+}
+
+const sign = (caller: Caller, runId: string) => derive("job", `${caller.id}:${runId}`).toString("base64url");
+
+/** Job ids are signed for one caller, so nobody else can read the result. */
 export function toJobId(caller: Caller, runId: string): string {
   return `${runId}.${sign(caller, runId)}`;
 }
