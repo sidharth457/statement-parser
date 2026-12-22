@@ -1,0 +1,17 @@
+node_modules/
+.next/
+.workflow-data/
+.data/
+.vercel/
+next-env.d.ts
+*.tsbuildinfo
+.env*
+!.env.example
+.release-denylist
+# Statements and exports never belong in this repo
+*.pdf
+*.csv
+*.xlsx
+*.xls
+.DS_Store
+/.swc

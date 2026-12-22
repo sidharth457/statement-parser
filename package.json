@@ -1,0 +1,39 @@
+{
+  "name": "statement-parser",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "start": "next start",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "key:new": "node scripts/new-key.mjs",
+    "check:release": "node scripts/check-release.mjs",
+    "test:e2e": "E2E=1 vitest run"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^1.25.0",
+    "@napi-rs/canvas": "^1.2.1",
+    "@vercel/blob": "^3.0.1",
+    "next": "^16.5.3",
+    "openai": "^7.80.0",
+    "pdfjs-dist": "^6.5.438",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "workflow": "^5.13.2",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "pdf-lib": "^1.17.1",
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2"
+  }
+}
