@@ -6,6 +6,7 @@ import { runLadder, type AttemptOutcome } from "@/lib/ladder";
 import { parseReply, UnusableReplyError } from "@/lib/model";
 import { modelsFor } from "@/lib/models";
 import { toCents } from "@/lib/money";
+import { type ProgressEvent, rowReader, summarize } from "@/lib/progress";
 import { reconcile } from "@/lib/reconcile";
 import { buildResult } from "@/lib/result";
 import { ownsFile, newFileId } from "@/lib/storage";
@@ -151,5 +152,45 @@ describe("access", () => {
     expect(ownsFile(a.id, file)).toBe(true);
     expect(ownsFile(b.id, file)).toBe(false);
     expect(ownsFile(a.id, `uploads/${a.id}/../../secret.pdf`)).toBe(false);
+  });
+});
+
+describe("live progress", () => {
+  it("reads each row once, only when it is complete", () => {
+    const full = JSON.stringify(REPLY);
+    const read = rowReader();
+    const seen = [];
+    for (let end = 0; end <= full.length; end += 7) seen.push(...read(full.slice(0, end)));
+    seen.push(...read(full));
+    expect(seen).toEqual(REPLY.accounts[0].transactions);
+    expect(rowReader()('[{"date": null, "description": "a \\"b\\" }", "amount": -1.5}, {"date": "20')).toEqual([
+      { date: null, description: 'a "b" }', amount: -1.5 },
+    ]);
+  });
+  it("tells the story of a second read", () => {
+    const row = { date: null, description: "x", amount: 1 };
+    const events: ProgressEvent[] = [
+      { type: "opened", pages: 2, modality: "TEXT" },
+      { type: "reading", model: "gpt-5.6-luna", modality: "TEXT" },
+      { type: "rows", rows: [row, row] },
+      { type: "checked", transactions: 2, reconciled: false, reason: "off by 5.00" },
+      { type: "reading", model: "claude-sonnet-5", modality: "TEXT" },
+      { type: "rows", rows: [row] },
+    ];
+    const { steps, rows } = summarize(events, true);
+    expect(steps.map((s) => [s.state, s.title])).toEqual([
+      ["done", "Uploaded"], ["done", "Opened 2 pages"], ["retry", "Read 2 transactions"], ["active", "Reading the text again"],
+    ]);
+    expect(rows).toHaveLength(1);
+  });
+  it("restarts a read that was interrupted, and always shows something active", () => {
+    const reading: ProgressEvent = { type: "reading", model: "claude-sonnet-5", modality: "IMAGES" };
+    const opened: ProgressEvent = { type: "opened", pages: 1, modality: "IMAGES" };
+    expect(summarize([opened, reading, reading], true).steps).toHaveLength(3);
+    const checked: ProgressEvent = { type: "checked", transactions: 1, reconciled: true, reason: null };
+    for (const events of [[], [opened], [opened, reading, checked], [opened, reading, { type: "unreadable" } as const]]) {
+      expect(summarize(events, true).steps.at(-1)!.state).toBe("active");
+    }
+    expect(summarize([], false).steps.at(-1)!.state).toBe("active");
   });
 });

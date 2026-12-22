@@ -26,10 +26,18 @@ export interface ModelReply {
 const claude = (apiKey: string) => new Anthropic({ apiKey, authToken: null, maxRetries: 0 });
 const openAI = (apiKey: string) => new OpenAI({ apiKey, maxRetries: 0 });
 
-export function askModel(model: string, keys: AiKeys, content: StatementContent): Promise<ModelReply> {
-  if (!model.startsWith("gpt-")) return askClaude(model, keys.anthropic, content);
+/** Called with the whole reply so far, each time more of it arrives. */
+type OnText = (replySoFar: string) => void;
+
+export async function askModel(
+  model: string,
+  keys: AiKeys,
+  content: StatementContent,
+  onText: OnText = () => {},
+): Promise<ModelReply> {
+  if (!model.startsWith("gpt-")) return askClaude(model, keys.anthropic, content, onText);
   if (!keys.openai) throw new UnusableReplyError("no OpenAI key");
-  return askOpenAI(model, keys.openai, content);
+  return askOpenAI(model, keys.openai, content, onText);
 }
 
 /** Problems only the key's owner can fix. Retrying will not help. */
@@ -62,7 +70,7 @@ function instruction(content: StatementContent): string {
     : "Here are the statement pages, in order. Extract per the system instructions. Return only the JSON object.";
 }
 
-async function askClaude(model: string, apiKey: string, content: StatementContent): Promise<ModelReply> {
+async function askClaude(model: string, apiKey: string, content: StatementContent, onText: OnText): Promise<ModelReply> {
   const images = "images" in content ? content.images : [];
   // Thinking can use up the whole output budget on dense statements. Newer
   // models cannot turn it off, so they get low effort instead.
@@ -91,6 +99,7 @@ async function askClaude(model: string, apiKey: string, content: StatementConten
       },
       { signal: AbortSignal.timeout(TIMEOUT_MS) },
     )
+    .on("text", (_, replySoFar) => onText(replySoFar))
     .finalMessage();
 
   if (message.stop_reason !== "end_turn") {
@@ -103,12 +112,14 @@ async function askClaude(model: string, apiKey: string, content: StatementConten
   };
 }
 
-async function askOpenAI(model: string, apiKey: string, content: StatementContent): Promise<ModelReply> {
+async function askOpenAI(model: string, apiKey: string, content: StatementContent, onText: OnText): Promise<ModelReply> {
   const images = "images" in content ? content.images : [];
-  const completion = await openAI(apiKey).chat.completions.create(
+  const stream = await openAI(apiKey).chat.completions.create(
     {
       model,
       max_completion_tokens: MAX_OUTPUT_TOKENS,
+      stream: true,
+      stream_options: { include_usage: true },
       messages: [
         { role: "system", content: EXTRACTION_PROMPT },
         {
@@ -126,14 +137,20 @@ async function askOpenAI(model: string, apiKey: string, content: StatementConten
     { signal: AbortSignal.timeout(TIMEOUT_MS) },
   );
 
-  const choice = completion.choices[0];
-  if (choice?.finish_reason !== "stop") {
-    throw new UnusableReplyError(`stopped early: ${choice?.finish_reason}`);
+  let text = "";
+  let finish: string | null = null;
+  let usage: OpenAI.CompletionUsage | null | undefined;
+  for await (const chunk of stream) {
+    const choice = chunk.choices[0];
+    if (choice?.delta.content) onText((text += choice.delta.content));
+    finish = choice?.finish_reason ?? finish;
+    usage = chunk.usage ?? usage;
   }
+  if (finish !== "stop") throw new UnusableReplyError(`stopped early: ${finish}`);
   return {
-    text: choice.message.content ?? "",
-    inputTokens: completion.usage?.prompt_tokens ?? 0,
-    outputTokens: completion.usage?.completion_tokens ?? 0,
+    text,
+    inputTokens: usage?.prompt_tokens ?? 0,
+    outputTokens: usage?.completion_tokens ?? 0,
   };
 }
 

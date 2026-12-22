@@ -24,6 +24,8 @@ curl -X POST "$URL/api/v1/parse" -H "X-Anthropic-Key: $ANTHROPIC_KEY" \
 curl "$URL/api/v1/jobs/$JOB_ID" -H "X-Anthropic-Key: $ANTHROPIC_KEY"
 ```
 
+While a job runs, add `?after=0` to get its progress events, then `?after=<events received so far>`.
+
 For files up to 20 MB, call `POST /api/v1/uploads`, `PUT` the PDF to the returned `uploadUrl` with
 the returned headers, then `POST /api/v1/parse` with `{"fileId": "..."}` as JSON.
 
